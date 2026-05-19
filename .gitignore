@@ -1,0 +1,10 @@
+# 测试下载的视频/图片文件
+测试功能/
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# PyInstaller 构建临时文件
+build/
+*.spec
