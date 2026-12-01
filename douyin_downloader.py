@@ -497,24 +497,29 @@ class DouyinDownloader:
                 page.on("response", handle_response)
                 page.goto(
                     url,
-                    timeout=25_000 if headless else 60_000,
+                    timeout=30_000 if headless else 90_000,
                     wait_until="domcontentloaded",
                 )
                 if self._is_verification(page):
                     raise RuntimeError("遇到人机验证页")
+                page.wait_for_timeout(2_000)  # 等前端把首屏接口发出去
 
+                # 抖音首屏很慢（实测 domcontentloaded 就要 30 秒上下），接口数据
+                # 更晚才回来，所以「连续 N 轮没新数据」的门槛不能设太小，
+                # 否则会在数据回来之前就把浏览器关掉，表现成「拿不到内容」。
                 idle_rounds = 0
-                for _ in range(40):
+                deadline = time.monotonic() + (45 if headless else 120)
+                while time.monotonic() < deadline:
                     if self.cancel_event.is_set():
                         raise DownloadCancelled
                     if len(self._dedupe(collected)) >= count:
                         break
                     before = len(collected)
                     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                    page.wait_for_timeout(1_500)
+                    page.wait_for_timeout(2_000)
                     if len(collected) == before:
                         idle_rounds += 1
-                        if idle_rounds >= 3:  # 连续三轮没有新数据，认定到底了
+                        if idle_rounds >= 12:  # 24 秒没有新数据才认定到底
                             break
                     else:
                         idle_rounds = 0
