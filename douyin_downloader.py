@@ -1,375 +1,797 @@
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-import threading
-import re
-import os
+"""抖音视频 / 图集批量下载器（tkinter 图形界面）。
+
+相对最初版本的主要改动：
+  * 并发下载（线程数可调，默认 3），不再一条一条排队
+  * 跳过已下载 + 先写 .part 再原子改名，中断不会留下半截文件
+  * 网络失败自动重试（3 次，指数退避），结束时汇总失败清单
+  * 「停止」按钮真正能中断下载，不会卡在窗口关闭上
+  * 浏览器一定关闭；系统 Chrome 不可用时自动回退 Playwright 自带 Chromium
+  * 保存并复用登录态，用于点赞、收藏等需要登录的列表页
+  * 支持直接粘贴分享文案（自动从文字里抽出链接）和单条视频链接
+  * 记住上次的保存目录、数量、线程数
+"""
+
+from __future__ import annotations
+
 import json
+import os
+import re
+import threading
+import time
+import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Any
+
 import requests
-from urllib.parse import unquote
+
+APP_NAME = "DouyinDownloader"
+USER_HOME_URL = "https://www.douyin.com/user/"
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+BASE_HEADERS = {"User-Agent": UA, "Referer": "https://www.douyin.com/"}
+# 让自动化浏览器少露破绽：去掉最明显的 webdriver 标记
+LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
+
+# 配置文件与登录态都放在 %APPDATA%\DouyinDownloader 下，避免污染工作目录
+CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / APP_NAME
+CONFIG_FILE = CONFIG_DIR / "config.json"
+STATE_FILE = CONFIG_DIR / "state.json"  # Playwright storage_state（含 Cookie）
+
+INVALID_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+SHARE_URL = re.compile(r"https?://[^\s\"'<>，。！？、]+", re.IGNORECASE)
+# Windows 上无法作为文件名的保留字
+RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+# 判定「已登录」的 Cookie 名（抖音登录后会下发其中之一）
+LOGIN_COOKIES = ("sessionid", "sessionid_ss", "sid_guard", "uid_tt")
+
+MAX_RETRY = 3
+CHUNK_SIZE = 64 * 1024
 
 
+class DownloadCancelled(Exception):
+    """用户点了停止。"""
+
+
+# --------------------------------------------------------------------------- #
+# 纯函数：便于单独测试
+# --------------------------------------------------------------------------- #
+def extract_first_url(text: str) -> str:
+    """从用户粘贴的内容里取出第一个 http(s) 链接。
+
+    抖音分享出来的是「标题 + 口令 + 链接」的整段文案，直接丢给浏览器会 404，
+    所以先抽链接。
+    """
+    match = SHARE_URL.search(text or "")
+    return match.group(0).rstrip(".,;，。；、") if match else (text or "").strip()
+
+
+def sanitize_filename(text: str, fallback: str, max_bytes: int = 120) -> str:
+    """把作品描述变成安全的文件名。
+
+    处理 Windows 非法字符、结尾的点与空格、保留设备名，并按 UTF-8 字节截断
+    （按字符截断在中文上会撑破 255 字节上限）。
+    """
+    name = INVALID_CHARS.sub("_", (text or "").replace("\r", " ").replace("\n", " "))
+    name = re.sub(r"\s+", " ", name).strip()
+    name = name.strip(" .")
+    if not name:
+        name = str(fallback or "untitled")
+
+    encoded = name.encode("utf-8")
+    if len(encoded) > max_bytes:
+        name = encoded[:max_bytes].decode("utf-8", "ignore").strip(" .")
+    if not name:
+        name = str(fallback or "untitled")
+
+    if name.upper().split(".")[0] in RESERVED_NAMES:
+        name = f"_{name}"
+    return name
+
+
+def human_size(num_bytes: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if num_bytes < 1024 or unit == "GB":
+            return f"{num_bytes:.1f} {unit}"
+        num_bytes /= 1024
+    return f"{num_bytes:.1f} GB"
+
+
+def guess_image_ext(url: str) -> str:
+    lowered = url.lower().split("?")[0]
+    for ext in (".jpeg", ".jpg", ".png", ".gif", ".webp", ".heic"):
+        if lowered.endswith(ext):
+            return ext
+    if ".webp" in lowered:
+        return ".webp"
+    return ".jpeg"
+
+
+def load_config() -> dict[str, Any]:
+    try:
+        with CONFIG_FILE.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(data: dict[str, Any]) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        with CONFIG_FILE.open("w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+    except OSError:
+        pass  # 配置存不下来不该影响下载
+
+
+# --------------------------------------------------------------------------- #
+# 界面
+# --------------------------------------------------------------------------- #
 class DouyinDownloader:
-    def __init__(self, root):
+    def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("抖音视频批量下载器")
-        self.root.geometry("680x520")
-        self.root.resizable(False, False)
+        self.root.geometry("760x600")
+        self.root.minsize(680, 520)
 
         self.is_downloading = False
+        self.cancel_event = threading.Event()
+        self._total = 0
+        self._done = 0
+        self._lock = threading.Lock()
+        self._failures: list[str] = []
+
+        self._cfg = load_config()
         self._build_ui()
 
-    def _build_ui(self):
-        main = ttk.Frame(self.root, padding=16)
+    # -- UI ---------------------------------------------------------------- #
+    def _build_ui(self) -> None:
+        main = ttk.Frame(self.root, padding=14)
         main.pack(fill=tk.BOTH, expand=True)
 
-        # URL input
-        ttk.Label(main, text="博主主页链接:").grid(row=0, column=0, sticky=tk.W, pady=(0, 4))
-        self.url_var = tk.StringVar(value="https://www.douyin.com/user/")
-        url_frame = ttk.Frame(main)
-        url_frame.grid(row=1, column=0, columnspan=3, sticky=tk.EW, pady=(0, 10))
-        self.url_entry = ttk.Entry(url_frame, textvariable=self.url_var, width=70)
-        self.url_entry.pack(fill=tk.X)
+        ttk.Label(main, text="链接（博主主页 / 单条视频 / 直接粘贴分享文案都可以）:").grid(
+            row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 4)
+        )
+        self.url_var = tk.StringVar(value=USER_HOME_URL)
+        ttk.Entry(main, textvariable=self.url_var).grid(
+            row=1, column=0, columnspan=2, sticky=tk.EW, pady=(0, 10)
+        )
 
-        # Folder selection
-        ttk.Label(main, text="保存到:").grid(row=2, column=0, sticky=tk.W, pady=(0, 4))
+        ttk.Label(main, text="保存到:").grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
         folder_frame = ttk.Frame(main)
-        folder_frame.grid(row=3, column=0, columnspan=3, sticky=tk.EW, pady=(0, 10))
-        self.folder_var = tk.StringVar()
-        self.folder_entry = ttk.Entry(folder_frame, textvariable=self.folder_var, width=55)
-        self.folder_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Button(folder_frame, text="浏览", command=self._browse_folder).pack(side=tk.LEFT, padx=(8, 0))
+        folder_frame.grid(row=3, column=0, columnspan=2, sticky=tk.EW, pady=(0, 10))
+        self.folder_var = tk.StringVar(value=self._cfg.get("folder", ""))
+        ttk.Entry(folder_frame, textvariable=self.folder_var).pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+        ttk.Button(folder_frame, text="浏览", command=self._browse_folder).pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
+        ttk.Button(folder_frame, text="打开", command=self._open_folder).pack(
+            side=tk.LEFT, padx=(4, 0)
+        )
 
-        # Download count
-        count_frame = ttk.Frame(main)
-        count_frame.grid(row=4, column=0, sticky=tk.W, pady=(0, 10))
-        ttk.Label(count_frame, text="下载数量:").pack(side=tk.LEFT)
-        self.count_var = tk.IntVar(value=10)
-        count_spin = ttk.Spinbox(count_frame, from_=1, to=50, textvariable=self.count_var, width=5)
-        count_spin.pack(side=tk.LEFT, padx=(8, 0))
+        options = ttk.Frame(main)
+        options.grid(row=4, column=0, columnspan=2, sticky=tk.EW, pady=(0, 10))
 
-        # Download button
-        self.btn_download = ttk.Button(main, text="开始下载", command=self._start_download)
-        self.btn_download.grid(row=4, column=1, pady=(0, 10))
+        ttk.Label(options, text="下载数量:").pack(side=tk.LEFT)
+        self.count_var = tk.IntVar(value=int(self._cfg.get("count", 10)))
+        ttk.Spinbox(options, from_=1, to=200, textvariable=self.count_var, width=5).pack(
+            side=tk.LEFT, padx=(6, 14)
+        )
 
-        # Progress bar
-        self.progress = ttk.Progressbar(main, mode="determinate", length=640)
-        self.progress.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
-        self.progress_label = ttk.Label(main, text="就绪")
-        self.progress_label.grid(row=6, column=0, columnspan=3, sticky=tk.W, pady=(0, 6))
+        ttk.Label(options, text="并发:").pack(side=tk.LEFT)
+        self.thread_var = tk.IntVar(value=int(self._cfg.get("threads", 3)))
+        ttk.Spinbox(options, from_=1, to=8, textvariable=self.thread_var, width=4).pack(
+            side=tk.LEFT, padx=(6, 14)
+        )
 
-        # Log area
-        ttk.Label(main, text="日志:").grid(row=7, column=0, sticky=tk.W, pady=(0, 4))
+        self.skip_var = tk.BooleanVar(value=bool(self._cfg.get("skip_existing", True)))
+        ttk.Checkbutton(options, text="跳过已下载", variable=self.skip_var).pack(
+            side=tk.LEFT, padx=(0, 12)
+        )
+
+        self.btn_login = ttk.Button(options, text="登录", width=6, command=self._start_login)
+        self.btn_login.pack(side=tk.LEFT)
+        self.btn_stop = ttk.Button(options, text="停止", width=6, command=self._stop, state=tk.DISABLED)
+        self.btn_stop.pack(side=tk.LEFT, padx=(6, 0))
+        self.btn_download = ttk.Button(options, text="开始下载", command=self._start_download)
+        self.btn_download.pack(side=tk.LEFT, padx=(6, 0))
+
+        self.progress = ttk.Progressbar(main, mode="determinate", maximum=100)
+        self.progress.grid(row=5, column=0, columnspan=2, sticky=tk.EW, pady=(0, 6))
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(main, textvariable=self.status_var).grid(
+            row=6, column=0, columnspan=2, sticky=tk.W, pady=(0, 8)
+        )
+
+        ttk.Label(main, text="日志:").grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
         log_frame = ttk.Frame(main)
-        log_frame.grid(row=8, column=0, columnspan=3, sticky=tk.NSEW)
-        main.rowconfigure(8, weight=1)
+        log_frame.grid(row=8, column=0, columnspan=2, sticky=tk.NSEW)
 
-        self.log_text = tk.Text(log_frame, height=12, width=80, state=tk.DISABLED,
-                                bg="#1e1e1e", fg="#cccccc", font=("Consolas", 9),
-                                insertbackground="#cccccc", selectbackground="#264f78")
+        self.log_text = tk.Text(
+            log_frame,
+            height=14,
+            state=tk.DISABLED,
+            bg="#1e1e1e",
+            fg="#cccccc",
+            font=("Consolas", 9),
+            insertbackground="#cccccc",
+            selectbackground="#264f78",
+        )
         scrollbar = ttk.Scrollbar(log_frame, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scrollbar.set)
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
-        # Configure grid weights
         main.columnconfigure(0, weight=1)
+        main.rowconfigure(8, weight=1)
 
-    def _browse_folder(self):
+    # -- 线程与 UI 的桥接 --------------------------------------------------- #
+    def _ui(self, func, *args) -> None:
+        """从工作线程安全地改界面。Tk 只允许主线程操作控件。"""
+        try:
+            self.root.after(0, lambda: func(*args))
+        except (tk.TclError, RuntimeError):
+            pass  # 窗口已经关掉了
+
+    def _log(self, msg: str) -> None:
+        # 工作线程直接操作控件会让 Tk 崩掉，所以非主线程一律转投主线程
+        if threading.current_thread() is not threading.main_thread():
+            self._ui(self._log, msg)
+            return
+        stamp = time.strftime("%H:%M:%S")
+        try:
+            self.log_text.configure(state=tk.NORMAL)
+            self.log_text.insert(tk.END, f"[{stamp}] {msg}\n")
+            self.log_text.see(tk.END)
+            self.log_text.configure(state=tk.DISABLED)
+        except tk.TclError:
+            pass  # 窗口已经销毁
+
+    def _set_status(self, text: str, value: float | None = None) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            self._ui(self._set_status, text, value)
+            return
+        try:
+            self.status_var.set(text)
+            if value is not None:
+                self.progress["value"] = value
+        except tk.TclError:
+            pass
+
+    def _browse_folder(self) -> None:
         folder = filedialog.askdirectory(title="选择保存文件夹")
         if folder:
             self.folder_var.set(folder)
 
-    def _log(self, msg):
-        self.log_text.configure(state=tk.NORMAL)
-        self.log_text.insert(tk.END, msg + "\n")
-        self.log_text.see(tk.END)
-        self.log_text.configure(state=tk.DISABLED)
+    def _open_folder(self) -> None:
+        folder = self.folder_var.get().strip()
+        if folder and os.path.isdir(folder):
+            os.startfile(folder)  # noqa: S606 - Windows 图形程序的标准做法
+        else:
+            messagebox.showinfo("提示", "保存目录还不存在")
 
-    def _update_progress(self, value, text=""):
-        self.progress["value"] = value
-        if text:
-            self.progress_label.config(text=text)
-
-    def _start_download(self):
+    # -- 开始 / 停止 -------------------------------------------------------- #
+    def _start_download(self) -> None:
         if self.is_downloading:
             return
 
-        url = self.url_var.get().strip()
+        url = extract_first_url(self.url_var.get())
         folder = self.folder_var.get().strip()
-        count = self.count_var.get()
+        try:
+            count = max(1, min(200, int(self.count_var.get())))
+            threads = max(1, min(8, int(self.thread_var.get())))
+        except (tk.TclError, ValueError):
+            messagebox.showerror("错误", "下载数量和并发数必须是整数")
+            return
 
-        if not url or "douyin.com/user/" not in url:
-            messagebox.showerror("错误", "请输入有效的抖音博主主页链接")
+        if "douyin.com" not in url:
+            messagebox.showerror("错误", "请输入抖音链接（博主主页、单条视频或分享文案）")
             return
         if not folder:
             messagebox.showerror("错误", "请选择保存文件夹")
             return
 
-        os.makedirs(folder, exist_ok=True)
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("错误", f"无法创建保存目录：{exc}")
+            return
+
+        save_config(
+            {
+                "folder": folder,
+                "count": count,
+                "threads": threads,
+                "skip_existing": self.skip_var.get(),
+            }
+        )
 
         self.is_downloading = True
+        self.cancel_event = threading.Event()
+        self._total = 0
+        self._done = 0
+        self._failures = []
         self.btn_download.config(state=tk.DISABLED)
+        self.btn_login.config(state=tk.DISABLED)
+        self.btn_stop.config(state=tk.NORMAL)
         self.log_text.configure(state=tk.NORMAL)
         self.log_text.delete("1.0", tk.END)
         self.log_text.configure(state=tk.DISABLED)
-        self.progress["value"] = 0
+        self._set_status("正在获取内容列表...", 0)
 
-        thread = threading.Thread(target=self._download_worker, args=(url, folder, count), daemon=True)
-        thread.start()
+        threading.Thread(
+            target=self._download_worker,
+            args=(url, folder, count, threads, self.skip_var.get()),
+            daemon=True,
+        ).start()
 
-    def _is_slideshow(self, video):
-        if video.get("aweme_type") == 68:
-            return True
-        vid = video.get("video", {})
-        pa = vid.get("play_addr", {})
-        urls = pa.get("url_list", [])
-        if urls and ".mp3" in urls[0]:
-            return True
-        if video.get("images"):
-            return True
-        return False
+    def _stop(self) -> None:
+        self.cancel_event.set()
+        self.btn_stop.config(state=tk.DISABLED)
+        self._log("已请求停止，正在结束当前任务...")
 
-    def _download_worker(self, url, folder, count):
+    def _finish(self) -> None:
+        self.is_downloading = False
+        self.btn_download.config(state=tk.NORMAL)
+        self.btn_login.config(state=tk.NORMAL)
+        self.btn_stop.config(state=tk.DISABLED)
+
+    # -- 下载主流程 --------------------------------------------------------- #
+    def _download_worker(self, url: str, folder: str, count: int, threads: int, skip: bool) -> None:
         try:
-            self.root.after(0, self._log, "正在获取内容列表...")
-            self.root.after(0, self._update_progress, 0, "正在获取内容列表...")
+            self._log("正在打开页面获取内容列表...")
+            if STATE_FILE.exists():
+                self._log("检测到登录态，将复用 Cookie。")
+            items = self._fetch_items(url, count)
 
-            videos = self._fetch_video_list(url, count)
-
-            if not videos:
-                self.root.after(0, self._log, "未获取到内容，请检查链接是否正确")
-                self.root.after(0, self._update_progress, 0, "获取失败")
+            if self.cancel_event.is_set():
+                self._log("已停止。")
                 return
 
-            self.root.after(0, self._log, f"获取到 {len(videos)} 个内容，开始下载...")
-            self.root.after(0, self._update_progress, 0, f"共 {len(videos)} 个")
+            if not items:
+                self._log("未获取到内容：链接可能需要登录，或该主页没有公开作品。")
+                self._ui(self._set_status, "获取失败", 0)
+                return
 
-            success = 0
-            for i, video in enumerate(videos):
-                idx = i + 1
-                desc = video.get("desc", "")[:40]
-                is_slide = self._is_slideshow(video)
-                tag = "[图集]" if is_slide else "[视频]"
-                self.root.after(0, self._log, f"[{idx}/{len(videos)}] {tag} {desc}...")
-                self.root.after(0, self._update_progress,
-                                (i / len(videos)) * 100,
-                                f"[{idx}/{len(videos)}] {desc}")
+            self._total = len(items)
+            self._log(f"获取到 {self._total} 个内容，并发 {threads} 开始下载。")
+            self._ui(self._set_status, f"共 {self._total} 个", 0)
 
-                try:
-                    if is_slide:
-                        result = self._download_slideshow(video, folder, idx)
+            with ThreadPoolExecutor(max_workers=threads) as pool:
+                futures = {
+                    pool.submit(self._download_one, idx, item, folder, skip): idx
+                    for idx, item in enumerate(items, start=1)
+                }
+                for future in as_completed(futures):
+                    idx = futures[future]
+                    ok, message = future.result()
+                    if ok:
+                        self._log(f"[{idx}] 完成：{message}")
+                    elif message == "cancelled":
+                        continue
                     else:
-                        result = self._download_video(video, folder, idx)
-                    self.root.after(0, self._log, f"  完成: {result}")
-                    success += 1
-                except Exception as e:
-                    self.root.after(0, self._log, f"  失败: {e}")
+                        self._log(f"[{idx}] 失败：{message}")
+                        with self._lock:
+                            self._failures.append(f"[{idx}] {message}")
 
-            self.root.after(0, self._update_progress, 100, f"完成: {success}/{len(videos)}")
-            self.root.after(0, self._log, f"\n全部完成: {success}/{len(videos)}")
-            self.root.after(0, lambda: messagebox.showinfo("完成", f"下载完成: {success}/{len(videos)}"))
+            if self.cancel_event.is_set():
+                self._log(f"已停止，完成 {self._done}/{self._total}。")
+                self._ui(self._set_status, "已停止", None)
+                return
 
-        except Exception as e:
-            self.root.after(0, self._log, f"错误: {e}")
-            self.root.after(0, self._update_progress, 0, "发生错误")
-            self.root.after(0, lambda: messagebox.showerror("错误", str(e)))
+            self._ui(self._set_status, f"完成 {self._done}/{self._total}", 100)
+            self._log(f"全部结束：成功 {self._done}，失败 {len(self._failures)}。")
+
+            if self._failures:
+                preview = "\n".join(self._failures[:8])
+                more = "" if len(self._failures) <= 8 else f"\n... 另有 {len(self._failures) - 8} 条"
+                self._ui(
+                    messagebox.showwarning,
+                    "部分失败",
+                    f"成功 {self._done}/{self._total}，失败 {len(self._failures)}：\n\n{preview}{more}",
+                )
+            else:
+                self._ui(
+                    messagebox.showinfo,
+                    "完成",
+                    f"全部下载完成：{self._done}/{self._total}",
+                )
+        except DownloadCancelled:
+            self._log("已停止。")
+        except Exception as exc:  # noqa: BLE001 - 兜底，界面不能因为一个异常就死掉
+            self._log(f"错误：{exc}")
+            self._ui(self._set_status, "发生错误", 0)
+            self._ui(messagebox.showerror, "错误", str(exc))
         finally:
-            self.root.after(0, self._finish_download)
+            self._ui(self._finish)
 
-    def _fetch_video_list(self, url, count):
+    # -- 抓列表 ------------------------------------------------------------- #
+    def _fetch_items(self, url: str, count: int) -> list[dict[str, Any]]:
+        """先试无头，拿不到数据再换有头窗口重试。
+
+        实测（2026-12）：抖音对无头浏览器会下发人机验证页，headless 下连
+        domcontentloaded 都可能超时；有头窗口带真实指纹，能直接拿到数据。
+        有头跑通后顺手把 Cookie 存下来，下次无头往往就能过。
+        """
+        last_error: Exception | None = None
+        for headless in (True, False):
+            mode = "无头模式" if headless else "有头窗口"
+            self._log(f"尝试用{mode}打开页面...")
+            try:
+                items = self._collect(url, count, headless)
+            except DownloadCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 换一种模式再试
+                last_error = exc
+                self._log(f"{mode}失败：{exc}")
+                continue
+            if items:
+                return items
+            self._log(f"{mode}没有拿到作品数据。")
+
+        if last_error is not None:
+            raise RuntimeError(f"获取内容列表失败：{last_error}")
+        return []
+
+    def _collect(self, url: str, count: int, headless: bool) -> list[dict[str, Any]]:
+        """打开页面，从 XHR 响应里收集作品数据并滚动翻页。
+
+        作品列表是接口分页返回的，所以监听响应比解析 DOM 稳得多。
+        """
         from playwright.sync_api import sync_playwright
 
-        video_data = []
+        collected: list[dict[str, Any]] = []
 
-        def handle_response(response):
-            req_url = response.url
-            if "aweme" in req_url and ("post" in req_url or "list" in req_url):
-                try:
-                    body = response.json()
-                    if "aweme_list" in body:
-                        video_data.extend(body["aweme_list"])
-                except:
-                    pass
+        def handle_response(response) -> None:
+            if "douyin.com" not in response.url:
+                return
+            try:
+                body = response.json()
+            except Exception:
+                return
+            if not isinstance(body, dict):
+                return
+            listing = body.get("aweme_list")
+            if isinstance(listing, list):
+                collected.extend(item for item in listing if isinstance(item, dict))
+            detail = body.get("aweme_detail")
+            if isinstance(detail, dict):
+                collected.append(detail)
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, channel="chrome")
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                           "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        with sync_playwright() as playwright:
+            try:
+                browser = self._launch(playwright, headless)
+            except Exception as exc:
+                raise RuntimeError(
+                    "无法启动浏览器。请先安装 Chrome，或执行 `playwright install chromium`。"
+                ) from exc
+
+            try:
+                context = browser.new_context(**self._context_args())
+                page = context.new_page()
+                page.on("response", handle_response)
+                page.goto(
+                    url,
+                    timeout=25_000 if headless else 60_000,
+                    wait_until="domcontentloaded",
+                )
+                if self._is_verification(page):
+                    raise RuntimeError("遇到人机验证页")
+
+                idle_rounds = 0
+                for _ in range(40):
+                    if self.cancel_event.is_set():
+                        raise DownloadCancelled
+                    if len(self._dedupe(collected)) >= count:
+                        break
+                    before = len(collected)
+                    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    page.wait_for_timeout(1_500)
+                    if len(collected) == before:
+                        idle_rounds += 1
+                        if idle_rounds >= 3:  # 连续三轮没有新数据，认定到底了
+                            break
+                    else:
+                        idle_rounds = 0
+
+                # 有头跑通说明这套 Cookie 是「干净」的，存下来供下次无头复用
+                if not headless and self._dedupe(collected):
+                    self._save_state(context)
+            finally:
+                browser.close()  # 原来异常路径下会漏掉，浏览器进程残留
+
+        return self._dedupe(collected)[:count]
+
+    @staticmethod
+    def _launch(playwright, headless: bool):
+        """优先用系统 Chrome（指纹更真实）；没有就回退 Playwright 自带 Chromium。"""
+        try:
+            return playwright.chromium.launch(
+                headless=headless, channel="chrome", args=LAUNCH_ARGS
             )
-            page = context.new_page()
-            page.on("response", handle_response)
+        except Exception:
+            return playwright.chromium.launch(headless=headless, args=LAUNCH_ARGS)
 
-            page.goto(url, timeout=60000, wait_until="domcontentloaded")
+    @staticmethod
+    def _context_args() -> dict[str, Any]:
+        args: dict[str, Any] = {
+            "user_agent": UA,
+            "locale": "zh-CN",
+            "timezone_id": "Asia/Shanghai",
+            "viewport": {"width": 1280, "height": 800},
+        }
+        if STATE_FILE.exists():
+            args["storage_state"] = str(STATE_FILE)
+        return args
 
-            for i in range(20):
-                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                page.wait_for_timeout(2000)
-                if len(video_data) >= count:
-                    break
+    @staticmethod
+    def _is_verification(page) -> bool:
+        try:
+            title = page.title()
+        except Exception:
+            return False
+        return "验证" in title or "verify" in title.lower()
 
-            browser.close()
+    @staticmethod
+    def _save_state(context) -> None:
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            context.storage_state(path=str(STATE_FILE))
+        except OSError:
+            pass
 
-        # Deduplicate by aweme_id
-        seen = set()
-        unique = []
-        for v in video_data:
-            aid = v.get("aweme_id", "")
+    @staticmethod
+    def _dedupe(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        unique: list[dict[str, Any]] = []
+        for item in items:
+            aid = str(item.get("aweme_id") or "")
             if aid and aid not in seen:
                 seen.add(aid)
-                unique.append(v)
+                unique.append(item)
+        return unique
 
-        return unique[:count]
+    # -- 单个作品 ----------------------------------------------------------- #
+    def _download_one(self, idx: int, item: dict[str, Any], folder: str, skip: bool) -> tuple[bool, str]:
+        if self.cancel_event.is_set():
+            return False, "cancelled"
+        try:
+            if self._is_slideshow(item):
+                message = self._download_slideshow(item, folder, idx, skip)
+            else:
+                message = self._download_video(item, folder, idx, skip)
+            return True, message
+        except DownloadCancelled:
+            return False, "cancelled"
+        except Exception as exc:  # noqa: BLE001 - 单个作品失败不该影响整批
+            return False, str(exc)
+        finally:
+            with self._lock:
+                self._done += 1
+                done, total = self._done, self._total or 1
+            self._ui(self._set_status, f"进度 {done}/{total}", done / total * 100)
 
-    def _safe_name(self, desc, aweme_id, max_len=50):
-        safe = re.sub(r'[\\/:*?"<>|\n\r]', "_", desc)[:max_len].strip("_")
-        return safe if safe else aweme_id
+    @staticmethod
+    def _is_slideshow(item: dict[str, Any]) -> bool:
+        """图集（含动图）判定。"""
+        if item.get("aweme_type") == 68:
+            return True
+        if item.get("images"):
+            return True
+        urls = item.get("video", {}).get("play_addr", {}).get("url_list", []) or []
+        return bool(urls) and ".mp3" in str(urls[0])
 
-    def _http_get(self, url, stream=False):
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://www.douyin.com/",
-        }
-        resp = requests.get(url, headers=headers, timeout=60, stream=stream)
-        resp.raise_for_status()
-        return resp
-
-    def _download_file(self, url, filepath):
-        resp = self._http_get(url, stream=True)
-        with open(filepath, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                f.write(chunk)
-
-    def _pick_best_video_url(self, video):
-        vid = video.get("video", {})
-
-        # Try bit_rate for highest quality H.264
-        bit_rate = vid.get("bit_rate", [])
-        if bit_rate:
-            h264_rates = [br for br in bit_rate
-                          if "264" in br.get("gear_name", "")
-                          or "h264" in br.get("gear_name", "")]
-            if h264_rates:
-                h264_rates.sort(key=lambda x: x.get("quality_type", 0), reverse=True)
-                urls = h264_rates[0].get("play_addr", {}).get("url_list", [])
-                if urls:
-                    return urls[0]
-
-            # Fallback: highest quality from bit_rate
-            bit_rate.sort(key=lambda x: x.get("quality_type", 0), reverse=True)
-            for br in bit_rate:
-                urls = br.get("play_addr", {}).get("url_list", [])
-                if urls and ".mp4" in urls[0]:
-                    return urls[0]
-
-        # Fallback to play_addr
-        pa = vid.get("play_addr", {})
-        urls = pa.get("url_list", [])
-        if urls and ".mp3" not in urls[0]:
-            return urls[0]
-
-        # Try play_addr_h264
-        for key in ["play_addr_h264", "play_addr_264"]:
-            pa = vid.get(key, {})
-            urls = pa.get("url_list", [])
-            if urls:
-                return urls[0]
-
-        return None
-
-    def _download_video(self, video, folder, idx):
-        aweme_id = video.get("aweme_id", "unknown")
-        desc = video.get("desc", "")
-
-        play_url = self._pick_best_video_url(video)
+    def _download_video(self, item: dict[str, Any], folder: str, idx: int, skip: bool) -> str:
+        aweme_id = str(item.get("aweme_id") or f"unknown_{idx}")
+        desc = item.get("desc", "")
+        play_url = self._pick_best_video_url(item)
         if not play_url:
-            raise Exception("无视频下载地址")
+            raise RuntimeError("找不到视频下载地址")
 
-        safe_desc = self._safe_name(desc, aweme_id)
-        filename = f"{idx:02d}_{aweme_id}_{safe_desc}.mp4"
-        filepath = os.path.join(folder, filename)
+        name = sanitize_filename(desc, aweme_id)
+        filepath = os.path.join(folder, f"{idx:03d}_{aweme_id}_{name}.mp4")
 
-        self._download_file(play_url, filepath)
-        size_mb = os.path.getsize(filepath) / 1024 / 1024
-        return f"{size_mb:.1f} MB"
+        if skip and self._already_done(filepath):
+            return "已存在，跳过"
+        size = self._download_file(play_url, filepath)
+        return human_size(size)
 
-    def _download_slideshow(self, video, folder, idx):
-        aweme_id = video.get("aweme_id", "unknown")
-        desc = video.get("desc", "")
-        images = video.get("images", [])
-        vid = video.get("video", {})
-
-        safe_desc = self._safe_name(desc, aweme_id)
-        subfolder_name = f"{idx:02d}_{aweme_id}_{safe_desc}_图集"
-        subfolder = os.path.join(folder, subfolder_name)
+    def _download_slideshow(self, item: dict[str, Any], folder: str, idx: int, skip: bool) -> str:
+        aweme_id = str(item.get("aweme_id") or f"unknown_{idx}")
+        desc = item.get("desc", "")
+        images = item.get("images") or []
+        subfolder = os.path.join(
+            folder, f"{idx:03d}_{aweme_id}_{sanitize_filename(desc, aweme_id)}_图集"
+        )
         os.makedirs(subfolder, exist_ok=True)
 
         downloaded = 0
+        skipped = 0
+        failed: list[str] = []
 
-        # Download images
-        for i, img in enumerate(images):
-            urls = img.get("url_list", [])
+        for i, image in enumerate(images, start=1):
+            urls = [u for u in (image.get("url_list") or []) if isinstance(u, str)]
             if not urls:
                 continue
-            # Prefer jpeg, then webp, then first available
-            img_url = urls[0]
-            for u in urls:
-                if ".jpeg" in u or ".jpg" in u:
-                    img_url = u
-                    break
-                if ".webp" in u:
-                    img_url = u
+            # 优先 jpeg（体积小、兼容好），否则退 webp / 第一项
+            img_url = next((u for u in urls if ".jpeg" in u or ".jpg" in u), urls[0])
+            if not any(k in img_url for k in (".jpeg", ".jpg", ".png", ".gif", ".webp")):
+                img_url = next((u for u in urls if ".webp" in u), img_url)
 
-            ext = ".jpeg"
-            if ".webp" in img_url:
-                ext = ".webp"
-            elif ".png" in img_url:
-                ext = ".png"
-            elif ".gif" in img_url:
-                ext = ".gif"
-
-            img_path = os.path.join(subfolder, f"{i+1:02d}{ext}")
+            path = os.path.join(subfolder, f"{i:02d}{guess_image_ext(img_url)}")
+            if skip and self._already_done(path):
+                skipped += 1
+                continue
             try:
-                self._download_file(img_url, img_path)
+                self._download_file(img_url, path)
                 downloaded += 1
-            except Exception:
-                pass
+            except DownloadCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                failed.append(f"{i}: {exc}")
 
-        # Download background music
-        pa = vid.get("play_addr", {})
-        urls = pa.get("url_list", [])
-        music_url = None
-        if urls and ".mp3" in urls[0]:
-            music_url = urls[0]
-        else:
-            # Try download_addr or other fields
-            for key in ["download_addr", "play_addr"]:
-                pa2 = vid.get(key, {})
-                for u in pa2.get("url_list", []):
-                    if ".mp3" in u:
-                        music_url = u
-                        break
-                if music_url:
-                    break
-
-        if music_url:
-            music_path = os.path.join(subfolder, "bgm.mp3")
+        music_url = self._pick_music_url(item)
+        if music_url and not (skip and self._already_done(os.path.join(subfolder, "bgm.mp3"))):
             try:
-                self._download_file(music_url, music_path)
+                self._download_file(music_url, os.path.join(subfolder, "bgm.mp3"))
+            except DownloadCancelled:
+                raise
             except Exception:
-                pass
+                pass  # 背景音乐拿不到不算失败
 
-        return f"{downloaded} 张图片" + (" + 背景音乐" if music_url else "")
+        parts = [f"{downloaded} 张图片"]
+        if skipped:
+            parts.append(f"跳过 {skipped}")
+        if music_url:
+            parts.append("含背景音乐")
+        if failed:
+            parts.append(f"失败 {len(failed)} 张（{failed[0]}）")
+        return "，".join(parts)
 
-    def _finish_download(self):
-        self.is_downloading = False
-        self.btn_download.config(state=tk.NORMAL)
+    @staticmethod
+    def _pick_music_url(item: dict[str, Any]) -> str | None:
+        video = item.get("video", {}) or {}
+        for key in ("play_addr", "download_addr"):
+            for url in (video.get(key, {}) or {}).get("url_list", []) or []:
+                if isinstance(url, str) and ".mp3" in url:
+                    return url
+        music = (item.get("music") or {}).get("play_url") or {}
+        urls = [u for u in (music.get("url_list") or []) if isinstance(u, str)]
+        return urls[0] if urls else None
+
+    @staticmethod
+    def _pick_best_video_url(item: dict[str, Any]) -> str | None:
+        """挑码率最高的地址；优先 H.264（兼容性最好）。"""
+        video = item.get("video", {}) or {}
+        bit_rates = list(video.get("bit_rate") or [])
+
+        if bit_rates:
+            h264 = [
+                br
+                for br in bit_rates
+                if "264" in str(br.get("gear_name", "")).lower()
+            ]
+            for group in (h264, bit_rates):
+                for br in sorted(group, key=lambda x: x.get("quality_type", 0), reverse=True):
+                    urls = (br.get("play_addr") or {}).get("url_list") or []
+                    if urls:
+                        return urls[0]
+
+        for key in ("play_addr", "play_addr_h264", "play_addr_264"):
+            for url in (video.get(key, {}) or {}).get("url_list", []) or []:
+                if isinstance(url, str) and ".mp3" not in url:
+                    return url
+        return None
+
+    # -- 文件通道 ----------------------------------------------------------- #
+    @staticmethod
+    def _already_done(path: str) -> bool:
+        """文件存在且非空，就认为下过了。"""
+        try:
+            return os.path.getsize(path) > 0
+        except OSError:
+            return False
+
+    def _download_file(self, url: str, filepath: str) -> int:
+        """下载到 .part 再原子改名：中断不会留下一个看起来完整的坏文件。"""
+        tmp_path = filepath + ".part"
+        last_error: Exception | None = None
+
+        for attempt in range(1, MAX_RETRY + 1):
+            try:
+                with requests.get(
+                    url, headers=BASE_HEADERS, timeout=60, stream=True
+                ) as response:
+                    response.raise_for_status()
+                    total = 0
+                    with open(tmp_path, "wb") as fh:
+                        for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
+                            if self.cancel_event.is_set():
+                                raise DownloadCancelled
+                            if chunk:
+                                fh.write(chunk)
+                                total += len(chunk)
+                    if total == 0:
+                        raise RuntimeError("下载内容为空")
+                os.replace(tmp_path, filepath)
+                return total
+            except DownloadCancelled:
+                self._cleanup(tmp_path)
+                raise
+            except Exception as exc:  # noqa: BLE001 - 网络错误重试
+                last_error = exc
+                self._cleanup(tmp_path)
+                if attempt < MAX_RETRY:
+                    time.sleep(1.5 * attempt)  # 线性退避，别把接口打爆
+        raise RuntimeError(f"重试 {MAX_RETRY} 次仍失败：{last_error}")
+
+    @staticmethod
+    def _cleanup(path: str) -> None:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    # -- 登录 --------------------------------------------------------------- #
+    def _start_login(self) -> None:
+        if self.is_downloading:
+            messagebox.showinfo("提示", "请先等当前下载结束")
+            return
+        self.btn_login.config(state=tk.DISABLED)
+        threading.Thread(target=self._login_worker, daemon=True).start()
+
+    def _login_worker(self) -> None:
+        """打开有头浏览器让用户扫码登录，检测到登录 Cookie 后保存登录态。"""
+        from playwright.sync_api import sync_playwright
+
+        self._log("正在打开浏览器，请扫码登录；登录成功后面板会提示并可关闭窗口。")
+        try:
+            with sync_playwright() as playwright:
+                browser = self._launch(playwright, headless=False)
+                try:
+                    context = browser.new_context(**self._context_args())
+                    page = context.new_page()
+                    page.goto("https://www.douyin.com/", timeout=60_000, wait_until="domcontentloaded")
+
+                    deadline = time.time() + 300  # 最多等 5 分钟
+                    logged_in = False
+                    while time.time() < deadline and browser.is_connected():
+                        try:
+                            page.wait_for_timeout(2_000)
+                        except Exception:
+                            break  # 用户把窗口关了
+                        names = {cookie.get("name") for cookie in context.cookies()}
+                        if names & set(LOGIN_COOKIES):
+                            logged_in = True
+                            break
+
+                    if logged_in:
+                        self._save_state(context)
+                        self._log(f"登录态已保存：{STATE_FILE}")
+                    else:
+                        self._log("未检测到登录（超时或窗口已关闭），登录态没有更新。")
+                finally:
+                    browser.close()
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"登录失败：{exc}")
+        finally:
+            self._ui(lambda: self.btn_login.config(state=tk.NORMAL))
 
 
-def main():
+def main() -> None:
     root = tk.Tk()
-    app = DouyinDownloader(root)
+    DouyinDownloader(root)
     root.mainloop()
 
 

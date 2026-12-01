@@ -1,10 +1,19 @@
 # 测试下载的视频/图片文件
 测试功能/
+下载/
 
-# Python 缓存
+# Python 缓存与虚拟环境
 __pycache__/
-*.pyc
+*.py[cod]
+.venv/
+venv/
 
-# PyInstaller 构建临时文件
+# PyInstaller 构建产物（exe 走 Releases 分发，不进仓库）
 build/
+dist/
 *.spec
+*.exe
+
+# 日志与临时文件
+*.log
+*.part
