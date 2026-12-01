@@ -37,6 +37,20 @@ BASE_HEADERS = {"User-Agent": UA, "Referer": "https://www.douyin.com/"}
 # 让自动化浏览器少露破绽：去掉最明显的 webdriver 标记
 LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
 
+# 档位名 → 实际画面高度。抖音的档位名不统一：normal_1080_0 是 1080p，
+# adapt_lowest_4_1 才是 4K（名字里只有一个 "4"）。
+GEAR_RESOLUTION = {
+    "4": 2160,
+    "2160": 2160,
+    "2k": 1440,
+    "1440": 1440,
+    "1080": 1080,
+    "720": 720,
+    "540": 540,
+    "480": 480,
+    "360": 360,
+}
+
 # 配置文件与登录态都放在 %APPDATA%\DouyinDownloader 下，避免污染工作目录
 CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -671,24 +685,49 @@ class DouyinDownloader:
         return urls[0] if urls else None
 
     @staticmethod
+    def _gear_resolution(gear_name: str) -> int:
+        """从档位名里读分辨率，例如 normal_1080_0 → 1080、adapt_lowest_4_1 → 2160。
+
+        注意：不能用 quality_type 排序。实测同一作品的档位是
+        normal_1080_0(quality_type=1)、normal_720_0(10)、normal_540_0(20)、
+        adapt_lowest_4_1(72) —— quality_type 越大反而越糊，按它降序取到的是
+        576x1024 的最差档，而 4K 档的 quality_type 是 72。
+        """
+        best = 0
+        for token in re.split(r"[^0-9a-z]+", str(gear_name).lower()):
+            resolution = GEAR_RESOLUTION.get(token)
+            if resolution and resolution > best:
+                best = resolution
+        return best
+
+    @staticmethod
     def _pick_best_video_url(item: dict[str, Any]) -> str | None:
-        """挑码率最高的地址；优先 H.264（兼容性最好）。"""
+        """挑最高画质的地址：先按档位分辨率，再按码率。
+
+        play_addr 是平台自带的「干净流」（无水印），但分辨率不一定是最高，
+        所以优先用 bit_rate 里带分辨率的档位。
+        """
         video = item.get("video", {}) or {}
-        bit_rates = list(video.get("bit_rate") or [])
 
-        if bit_rates:
-            h264 = [
-                br
-                for br in bit_rates
-                if "264" in str(br.get("gear_name", "")).lower()
-            ]
-            for group in (h264, bit_rates):
-                for br in sorted(group, key=lambda x: x.get("quality_type", 0), reverse=True):
-                    urls = (br.get("play_addr") or {}).get("url_list") or []
-                    if urls:
-                        return urls[0]
+        candidates: list[tuple[int, int, str]] = []
+        for entry in video.get("bit_rate") or []:
+            urls = (entry.get("play_addr") or {}).get("url_list") or []
+            if not urls:
+                continue
+            candidates.append(
+                (
+                    DouyinDownloader._gear_resolution(entry.get("gear_name", "")),
+                    int(entry.get("bit_rate") or 0),
+                    urls[0],
+                )
+            )
 
-        for key in ("play_addr", "play_addr_h264", "play_addr_264"):
+        if candidates:
+            candidates.sort(key=lambda item_: (item_[0], item_[1]), reverse=True)
+            return candidates[0][2]
+
+        # 没有档位信息时退回平台默认流
+        for key in ("play_addr_h264", "play_addr", "play_addr_265"):
             for url in (video.get(key, {}) or {}).get("url_list", []) or []:
                 if isinstance(url, str) and ".mp3" not in url:
                     return url
