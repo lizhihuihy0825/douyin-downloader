@@ -211,7 +211,14 @@ class DouyinDownloader:
 
         self.skip_var = tk.BooleanVar(value=bool(self._cfg.get("skip_existing", True)))
         ttk.Checkbutton(options, text="跳过已下载", variable=self.skip_var).pack(
-            side=tk.LEFT, padx=(0, 12)
+            side=tk.LEFT, padx=(0, 8)
+        )
+
+        # 4K 档位是 HEVC（is_bytevc1=1），Windows 自带播放器解不了；
+        # 默认给兼容性最好的 H.264（通常 1080p），要 4K 就取消勾选。
+        self.compat_var = tk.BooleanVar(value=bool(self._cfg.get("prefer_h264", True)))
+        ttk.Checkbutton(options, text="兼容优先(H.264)", variable=self.compat_var).pack(
+            side=tk.LEFT, padx=(0, 8)
         )
 
         self.btn_login = ttk.Button(options, text="登录", width=6, command=self._start_login)
@@ -328,6 +335,7 @@ class DouyinDownloader:
                 "count": count,
                 "threads": threads,
                 "skip_existing": self.skip_var.get(),
+                "prefer_h264": self.compat_var.get(),
             }
         )
 
@@ -346,7 +354,7 @@ class DouyinDownloader:
 
         threading.Thread(
             target=self._download_worker,
-            args=(url, folder, count, threads, self.skip_var.get()),
+            args=(url, folder, count, threads, self.skip_var.get(), self.compat_var.get()),
             daemon=True,
         ).start()
 
@@ -362,7 +370,9 @@ class DouyinDownloader:
         self.btn_stop.config(state=tk.DISABLED)
 
     # -- 下载主流程 --------------------------------------------------------- #
-    def _download_worker(self, url: str, folder: str, count: int, threads: int, skip: bool) -> None:
+    def _download_worker(
+        self, url: str, folder: str, count: int, threads: int, skip: bool, prefer_h264: bool
+    ) -> None:
         try:
             self._log("正在打开页面获取内容列表...")
             if STATE_FILE.exists():
@@ -384,7 +394,7 @@ class DouyinDownloader:
 
             with ThreadPoolExecutor(max_workers=threads) as pool:
                 futures = {
-                    pool.submit(self._download_one, idx, item, folder, skip): idx
+                    pool.submit(self._download_one, idx, item, folder, skip, prefer_h264): idx
                     for idx, item in enumerate(items, start=1)
                 }
                 for future in as_completed(futures):
@@ -582,14 +592,21 @@ class DouyinDownloader:
         return unique
 
     # -- 单个作品 ----------------------------------------------------------- #
-    def _download_one(self, idx: int, item: dict[str, Any], folder: str, skip: bool) -> tuple[bool, str]:
+    def _download_one(
+        self,
+        idx: int,
+        item: dict[str, Any],
+        folder: str,
+        skip: bool,
+        prefer_h264: bool = True,
+    ) -> tuple[bool, str]:
         if self.cancel_event.is_set():
             return False, "cancelled"
         try:
             if self._is_slideshow(item):
                 message = self._download_slideshow(item, folder, idx, skip)
             else:
-                message = self._download_video(item, folder, idx, skip)
+                message = self._download_video(item, folder, idx, skip, prefer_h264)
             return True, message
         except DownloadCancelled:
             return False, "cancelled"
@@ -611,10 +628,17 @@ class DouyinDownloader:
         urls = item.get("video", {}).get("play_addr", {}).get("url_list", []) or []
         return bool(urls) and ".mp3" in str(urls[0])
 
-    def _download_video(self, item: dict[str, Any], folder: str, idx: int, skip: bool) -> str:
+    def _download_video(
+        self,
+        item: dict[str, Any],
+        folder: str,
+        idx: int,
+        skip: bool,
+        prefer_h264: bool = True,
+    ) -> str:
         aweme_id = str(item.get("aweme_id") or f"unknown_{idx}")
         desc = item.get("desc", "")
-        play_url = self._pick_best_video_url(item)
+        play_url = self._pick_best_video_url(item, prefer_h264)
         if not play_url:
             raise RuntimeError("找不到视频下载地址")
 
@@ -706,33 +730,44 @@ class DouyinDownloader:
         return best
 
     @staticmethod
-    def _pick_best_video_url(item: dict[str, Any]) -> str | None:
-        """挑最高画质的地址：先按档位分辨率，再按码率。
+    def _pick_best_video_url(item: dict[str, Any], prefer_h264: bool = True) -> str | None:
+        """挑清晰度最高的地址：先按档位分辨率，再按码率。
 
-        play_addr 是平台自带的「干净流」（无水印），但分辨率不一定是最高，
-        所以优先用 bit_rate 里带分辨率的档位。
+        prefer_h264=True 时只在 H.264 档位里挑（is_bytevc1=0）——抖音的 4K
+        档位都是 HEVC（is_bytevc1=1），Windows 自带播放器和很多手机相册
+        解不了，表现为「文件下载了但播不动」。取消勾选就允许 4K/HEVC。
         """
         video = item.get("video", {}) or {}
 
-        candidates: list[tuple[int, int, str]] = []
-        for entry in video.get("bit_rate") or []:
-            urls = (entry.get("play_addr") or {}).get("url_list") or []
-            if not urls:
-                continue
-            candidates.append(
-                (
-                    DouyinDownloader._gear_resolution(entry.get("gear_name", "")),
-                    int(entry.get("bit_rate") or 0),
-                    urls[0],
+        def collect(only_h264: bool) -> list[tuple[int, int, str]]:
+            picked: list[tuple[int, int, str]] = []
+            for entry in video.get("bit_rate") or []:
+                if only_h264 and int(entry.get("is_bytevc1") or 0) == 1:
+                    continue  # 1 = HEVC/bytevc1，跳过
+                urls = (entry.get("play_addr") or {}).get("url_list") or []
+                if not urls:
+                    continue
+                picked.append(
+                    (
+                        DouyinDownloader._gear_resolution(entry.get("gear_name", "")),
+                        int(entry.get("bit_rate") or 0),
+                        urls[0],
+                    )
                 )
-            )
+            return picked
 
+        candidates = collect(prefer_h264) if prefer_h264 else []
+        if not candidates:
+            candidates = collect(False)
         if candidates:
-            candidates.sort(key=lambda item_: (item_[0], item_[1]), reverse=True)
+            candidates.sort(key=lambda candidate: (candidate[0], candidate[1]), reverse=True)
             return candidates[0][2]
 
-        # 没有档位信息时退回平台默认流
-        for key in ("play_addr_h264", "play_addr", "play_addr_265"):
+        # 没有档位信息时退回平台默认流（4K 在 play_addr_265 里）
+        keys = ("play_addr_h264", "play_addr", "play_addr_265")
+        if not prefer_h264:
+            keys = ("play_addr_265", "play_addr", "play_addr_h264")
+        for key in keys:
             for url in (video.get(key, {}) or {}).get("url_list", []) or []:
                 if isinstance(url, str) and ".mp3" not in url:
                     return url
