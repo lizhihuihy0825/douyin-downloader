@@ -14,10 +14,11 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [1/3] 安装 PyInstaller...
+echo [1/3] 安装依赖与 PyInstaller...
+python -m pip install -r requirements.txt -q
 python -m pip install --upgrade pyinstaller -q
 if errorlevel 1 (
-    echo PyInstaller 安装失败！
+    echo 依赖安装失败！
     pause
     exit /b 1
 )
@@ -29,6 +30,7 @@ python -m PyInstaller --onefile --windowed --clean --noconfirm ^
     --hidden-import playwright ^
     --hidden-import playwright.sync_api ^
     --hidden-import playwright._impl ^
+    --hidden-import PIL._tkinter_finder ^
     douyin_downloader.py
 
 if errorlevel 1 (

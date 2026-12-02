@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 import requests
+from PIL import Image, ImageOps, ImageTk
 
 APP_NAME = "DouyinDownloader"
 USER_HOME_URL = "https://www.douyin.com/user/"
@@ -69,6 +71,34 @@ LOGIN_COOKIES = ("sessionid", "sessionid_ss", "sid_guard", "uid_tt")
 
 MAX_RETRY = 3
 CHUNK_SIZE = 64 * 1024
+
+# 界面配色：浅灰底 + 白卡片 + 抖音红做点缀，日志区单独用深色
+THEME = {
+    "bg": "#F2F3F5",
+    "card": "#FFFFFF",
+    "header": "#16171A",
+    "text": "#1F2329",
+    "muted": "#646A73",
+    "border": "#E5E6EB",
+    "accent": "#FE2C55",
+    "log_bg": "#1B1C1F",
+    "log_border": "#2A2C31",
+}
+
+# 预览缩略图的尺寸（3:4 竖版，抖音封面大多是 9:16，按宽度铺满后裁到同一高度）
+THUMB_WIDTH = 168
+THUMB_HEIGHT = 224
+
+
+def _guess_log_tag(msg: str) -> str:
+    """按内容给日志行上色，免得调用处到处传 tag。"""
+    if "错误" in msg or "失败" in msg or "异常" in msg:
+        return "err"
+    if "已停止" in msg or "没有拿到" in msg or "未获取" in msg or "跳过" in msg:
+        return "warn"
+    if "完成" in msg or "成功" in msg or "获取到" in msg:
+        return "ok"
+    return "info"
 
 
 class DownloadCancelled(Exception):
@@ -154,8 +184,8 @@ class DouyinDownloader:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("抖音视频批量下载器")
-        self.root.geometry("760x600")
-        self.root.minsize(680, 520)
+        self.root.geometry("940x740")
+        self.root.minsize(860, 620)
 
         self.is_downloading = False
         self.cancel_event = threading.Event()
@@ -163,99 +193,294 @@ class DouyinDownloader:
         self._done = 0
         self._lock = threading.Lock()
         self._failures: list[str] = []
+        self._preview_ctx: dict[str, str] = {}
 
         self._cfg = load_config()
         self._build_ui()
 
     # -- UI ---------------------------------------------------------------- #
     def _build_ui(self) -> None:
-        main = ttk.Frame(self.root, padding=14)
-        main.pack(fill=tk.BOTH, expand=True)
+        self._apply_theme()
 
-        ttk.Label(main, text="链接（博主主页 / 单条视频 / 直接粘贴分享文案都可以）:").grid(
-            row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 4)
-        )
+        header = tk.Frame(self.root, bg=THEME["header"], height=74)
+        header.pack(fill=tk.X)
+        header.pack_propagate(False)
+        tk.Label(
+            header,
+            text="抖音视频下载器",
+            bg=THEME["header"],
+            fg="#FFFFFF",
+            font=("Microsoft YaHei UI", 16, "bold"),
+        ).place(x=20, y=12)
+        tk.Label(
+            header,
+            text="批量下载 · 图集带背景音乐 · 登录态复用 · 1080p / 4K 可选",
+            bg=THEME["header"],
+            fg="#8B8E94",
+            font=("Microsoft YaHei UI", 9),
+        ).place(x=22, y=44)
+
+        body = tk.Frame(self.root, bg=THEME["bg"])
+        body.pack(fill=tk.BOTH, expand=True, padx=16, pady=(14, 12))
+
+        # ---------------- 卡片一：链接与选项 ---------------- #
+        card = self._card(body)
+        card.pack(fill=tk.X)
+
+        row_url = tk.Frame(card, bg=THEME["card"])
+        row_url.pack(fill=tk.X, padx=16, pady=(14, 6))
+        ttk.Label(row_url, text="作品链接", width=8).pack(side=tk.LEFT)
         self.url_var = tk.StringVar(value=USER_HOME_URL)
-        ttk.Entry(main, textvariable=self.url_var).grid(
-            row=1, column=0, columnspan=2, sticky=tk.EW, pady=(0, 10)
-        )
+        url_entry = ttk.Entry(row_url, textvariable=self.url_var)
+        url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
+        ttk.Button(
+            row_url, text="粘贴", style="Secondary.TButton", width=6, command=self._paste_clipboard
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
-        ttk.Label(main, text="保存到:").grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
-        folder_frame = ttk.Frame(main)
-        folder_frame.grid(row=3, column=0, columnspan=2, sticky=tk.EW, pady=(0, 10))
+        ttk.Label(
+            card,
+            text="支持博主主页、单条视频链接，也可以直接粘贴一整段分享文案（自动提取链接）",
+            style="Muted.TLabel",
+        ).pack(fill=tk.X, padx=16, pady=(0, 12))
+
+        row_dir = tk.Frame(card, bg=THEME["card"])
+        row_dir.pack(fill=tk.X, padx=16, pady=(0, 12))
+        ttk.Label(row_dir, text="保存到", width=8).pack(side=tk.LEFT)
         self.folder_var = tk.StringVar(value=self._cfg.get("folder", ""))
-        ttk.Entry(folder_frame, textvariable=self.folder_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True
+        ttk.Entry(row_dir, textvariable=self.folder_var).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, ipady=3
         )
-        ttk.Button(folder_frame, text="浏览", command=self._browse_folder).pack(
-            side=tk.LEFT, padx=(8, 0)
-        )
-        ttk.Button(folder_frame, text="打开", command=self._open_folder).pack(
-            side=tk.LEFT, padx=(4, 0)
-        )
+        ttk.Button(
+            row_dir, text="浏览", style="Secondary.TButton", width=6, command=self._browse_folder
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(
+            row_dir, text="打开", style="Secondary.TButton", width=6, command=self._open_folder
+        ).pack(side=tk.LEFT, padx=(6, 0))
 
-        options = ttk.Frame(main)
-        options.grid(row=4, column=0, columnspan=2, sticky=tk.EW, pady=(0, 10))
+        sep = tk.Frame(card, bg=THEME["border"], height=1)
+        sep.pack(fill=tk.X, padx=16)
 
-        ttk.Label(options, text="下载数量:").pack(side=tk.LEFT)
+        row_opt = tk.Frame(card, bg=THEME["card"])
+        row_opt.pack(fill=tk.X, padx=16, pady=(12, 12))
+        ttk.Label(row_opt, text="数量", width=5).pack(side=tk.LEFT)
         self.count_var = tk.IntVar(value=int(self._cfg.get("count", 10)))
-        ttk.Spinbox(options, from_=1, to=200, textvariable=self.count_var, width=5).pack(
-            side=tk.LEFT, padx=(6, 14)
+        ttk.Spinbox(row_opt, from_=1, to=200, textvariable=self.count_var, width=5).pack(
+            side=tk.LEFT, padx=(0, 18), ipady=2
         )
-
-        ttk.Label(options, text="并发:").pack(side=tk.LEFT)
+        ttk.Label(row_opt, text="并发", width=5).pack(side=tk.LEFT)
         self.thread_var = tk.IntVar(value=int(self._cfg.get("threads", 3)))
-        ttk.Spinbox(options, from_=1, to=8, textvariable=self.thread_var, width=4).pack(
-            side=tk.LEFT, padx=(6, 14)
+        ttk.Spinbox(row_opt, from_=1, to=8, textvariable=self.thread_var, width=4).pack(
+            side=tk.LEFT, padx=(0, 18), ipady=2
         )
-
         self.skip_var = tk.BooleanVar(value=bool(self._cfg.get("skip_existing", True)))
-        ttk.Checkbutton(options, text="跳过已下载", variable=self.skip_var).pack(
-            side=tk.LEFT, padx=(0, 8)
+        ttk.Checkbutton(row_opt, text="跳过已下载", variable=self.skip_var).pack(
+            side=tk.LEFT, padx=(0, 14)
         )
-
-        # 4K 档位是 HEVC（is_bytevc1=1），Windows 自带播放器解不了；
-        # 默认给兼容性最好的 H.264（通常 1080p），要 4K 就取消勾选。
+        # 4K 档位是 HEVC，Windows 自带播放器解不了；默认给 H.264。
         self.compat_var = tk.BooleanVar(value=bool(self._cfg.get("prefer_h264", True)))
-        ttk.Checkbutton(options, text="兼容优先(H.264)", variable=self.compat_var).pack(
-            side=tk.LEFT, padx=(0, 8)
+        ttk.Checkbutton(row_opt, text="兼容优先 (H.264)", variable=self.compat_var).pack(
+            side=tk.LEFT
         )
 
-        self.btn_login = ttk.Button(options, text="登录", width=6, command=self._start_login)
+        row_btn = tk.Frame(card, bg=THEME["card"])
+        row_btn.pack(fill=tk.X, padx=16, pady=(0, 14))
+        self.btn_login = ttk.Button(
+            row_btn, text="登录", style="Secondary.TButton", width=8, command=self._start_login
+        )
         self.btn_login.pack(side=tk.LEFT)
-        self.btn_stop = ttk.Button(options, text="停止", width=6, command=self._stop, state=tk.DISABLED)
-        self.btn_stop.pack(side=tk.LEFT, padx=(6, 0))
-        self.btn_download = ttk.Button(options, text="开始下载", command=self._start_download)
-        self.btn_download.pack(side=tk.LEFT, padx=(6, 0))
+        self.btn_preview = ttk.Button(
+            row_btn, text="预览 / 挑选", style="Secondary.TButton", command=self._start_preview
+        )
+        self.btn_preview.pack(side=tk.LEFT, padx=(8, 0))
+        self.btn_download = ttk.Button(
+            row_btn, text="开始下载", style="Primary.TButton", command=self._start_download
+        )
+        self.btn_download.pack(side=tk.LEFT, padx=(8, 0))
+        self.btn_stop = ttk.Button(
+            row_btn, text="停止", style="Danger.TButton", width=8, state=tk.DISABLED, command=self._stop
+        )
+        self.btn_stop.pack(side=tk.LEFT, padx=(8, 0))
 
-        self.progress = ttk.Progressbar(main, mode="determinate", maximum=100)
-        self.progress.grid(row=5, column=0, columnspan=2, sticky=tk.EW, pady=(0, 6))
+        # ---------------- 卡片二：进度与日志 ---------------- #
+        card2 = self._card(body)
+        card2.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
+
+        row_prog = tk.Frame(card2, bg=THEME["card"])
+        row_prog.pack(fill=tk.X, padx=16, pady=(14, 8))
         self.status_var = tk.StringVar(value="就绪")
-        ttk.Label(main, textvariable=self.status_var).grid(
-            row=6, column=0, columnspan=2, sticky=tk.W, pady=(0, 8)
+        self.status_label = tk.Label(
+            row_prog,
+            textvariable=self.status_var,
+            bg=THEME["card"],
+            fg=THEME["muted"],
+            font=("Microsoft YaHei UI", 10),
         )
+        self.status_label.pack(side=tk.LEFT)
+        self.progress = ttk.Progressbar(
+            row_prog, mode="determinate", maximum=100, style="Thin.Horizontal.TProgressbar"
+        )
+        self.progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(14, 0))
 
-        ttk.Label(main, text="日志:").grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
-        log_frame = ttk.Frame(main)
-        log_frame.grid(row=8, column=0, columnspan=2, sticky=tk.NSEW)
-
+        log_wrap = tk.Frame(card2, bg=THEME["log_border"], highlightthickness=1,
+                            highlightbackground=THEME["border"])
+        log_wrap.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 14))
         self.log_text = tk.Text(
-            log_frame,
-            height=14,
+            log_wrap,
+            height=12,
             state=tk.DISABLED,
-            bg="#1e1e1e",
-            fg="#cccccc",
+            bg=THEME["log_bg"],
+            fg="#C9D1D9",
             font=("Consolas", 9),
-            insertbackground="#cccccc",
-            selectbackground="#264f78",
+            relief=tk.FLAT,
+            insertbackground="#C9D1D9",
+            selectbackground="#264F78",
+            padx=10,
+            pady=8,
+            spacing1=1,
+            spacing3=1,
         )
-        scrollbar = ttk.Scrollbar(log_frame, command=self.log_text.yview)
+        self.log_text.tag_configure("ok", foreground="#4ADE80")
+        self.log_text.tag_configure("err", foreground="#FF7B72")
+        self.log_text.tag_configure("warn", foreground="#F2C94C")
+        self.log_text.tag_configure("info", foreground="#C9D1D9")
+        self.log_text.tag_configure("time", foreground="#6E7681")
+        scrollbar = ttk.Scrollbar(log_wrap, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scrollbar.set)
-        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        main.columnconfigure(0, weight=1)
-        main.rowconfigure(8, weight=1)
+    def _apply_theme(self) -> None:
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")  # clam 才能自由改颜色
+        except tk.TclError:
+            pass
+
+        self.root.configure(bg=THEME["bg"])
+        color_map = {
+            "card": THEME["card"],
+            "bg": THEME["bg"],
+            "text": THEME["text"],
+            "muted": THEME["muted"],
+            "border": THEME["border"],
+            "accent": THEME["accent"],
+        }
+        style.configure(
+            ".", font=("Microsoft YaHei UI", 10), background=color_map["card"],
+            foreground=color_map["text"], focuscolor=color_map["accent"],
+        )
+        style.configure("TFrame", background=color_map["card"])
+        style.configure("TLabel", background=color_map["card"], foreground=color_map["text"])
+        style.configure(
+            "Muted.TLabel",
+            background=color_map["card"],
+            foreground=color_map["muted"],
+            font=("Microsoft YaHei UI", 9),
+        )
+        style.configure(
+            "TEntry",
+            fieldbackground="#FFFFFF",
+            foreground=color_map["text"],
+            bordercolor=color_map["border"],
+            lightcolor=color_map["border"],
+            darkcolor=color_map["border"],
+            insertcolor=color_map["text"],
+            padding=4,
+        )
+        style.map(
+            "TEntry", bordercolor=[("focus", color_map["accent"])],
+            lightcolor=[("focus", color_map["accent"])],
+            darkcolor=[("focus", color_map["accent"])],
+        )
+        style.configure(
+            "TSpinbox",
+            fieldbackground="#FFFFFF",
+            foreground=color_map["text"],
+            bordercolor=color_map["border"],
+            arrowcolor=color_map["muted"],
+            padding=3,
+        )
+        style.configure(
+            "TCheckbutton",
+            background=color_map["card"],
+            foreground=color_map["text"],
+            indicatorcolor="#FFFFFF",
+        )
+        style.map(
+            "TCheckbutton",
+            background=[("active", color_map["card"])],
+            indicatorcolor=[("selected", color_map["accent"])],
+        )
+        style.configure(
+            "Primary.TButton",
+            background=color_map["accent"],
+            foreground="#FFFFFF",
+            borderwidth=0,
+            focusthickness=0,
+            padding=(20, 8),
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        style.map(
+            "Primary.TButton",
+            background=[("disabled", "#F5B7C4"), ("active", "#FF4D6D")],
+            foreground=[("disabled", "#FFFFFF")],
+            relief=[("pressed", "flat")],
+        )
+        style.configure(
+            "Secondary.TButton",
+            background="#F2F3F5",
+            foreground=color_map["text"],
+            borderwidth=0,
+            padding=(12, 7),
+        )
+        style.map(
+            "Secondary.TButton",
+            background=[("active", "#E5E6EB"), ("disabled", "#F7F8FA")],
+            foreground=[("disabled", "#A9AEB8")],
+        )
+        style.configure(
+            "Danger.TButton",
+            background="#FFF1F0",
+            foreground="#E5484D",
+            borderwidth=0,
+            padding=(12, 7),
+        )
+        style.map(
+            "Danger.TButton",
+            background=[("active", "#FFE0DE"), ("disabled", "#FAFAFB")],
+            foreground=[("disabled", "#C9CDD4")],
+        )
+        style.configure(
+            "Thin.Horizontal.TProgressbar",
+            troughcolor="#EDEEF0",
+            background=color_map["accent"],
+            bordercolor="#EDEEF0",
+            lightcolor=color_map["accent"],
+            darkcolor=color_map["accent"],
+            borderwidth=0,
+            thickness=6,
+        )
+        style.configure("TScrollbar", background="#D9DCE1", troughcolor="#F7F8FA", borderwidth=0)
+
+    def _card(self, parent: tk.Misc) -> tk.Frame:
+        return tk.Frame(
+            parent,
+            bg=THEME["card"],
+            highlightbackground=THEME["border"],
+            highlightthickness=1,
+            bd=0,
+        )
+
+    def _paste_clipboard(self) -> None:
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            return
+        url = extract_first_url(text)
+        if url:
+            self.url_var.set(url)
+        else:
+            self.url_var.set(text.strip())
 
     # -- 线程与 UI 的桥接 --------------------------------------------------- #
     def _ui(self, func, *args) -> None:
@@ -265,26 +490,34 @@ class DouyinDownloader:
         except (tk.TclError, RuntimeError):
             pass  # 窗口已经关掉了
 
-    def _log(self, msg: str) -> None:
+    def _log(self, msg: str, tag: str | None = None) -> None:
         # 工作线程直接操作控件会让 Tk 崩掉，所以非主线程一律转投主线程
         if threading.current_thread() is not threading.main_thread():
-            self._ui(self._log, msg)
+            self._ui(self._log, msg, tag)
             return
+        if tag is None:
+            tag = _guess_log_tag(msg)
         stamp = time.strftime("%H:%M:%S")
         try:
             self.log_text.configure(state=tk.NORMAL)
-            self.log_text.insert(tk.END, f"[{stamp}] {msg}\n")
+            self.log_text.insert(tk.END, f"{stamp}  ", "time")
+            self.log_text.insert(tk.END, f"{msg}\n", tag)
             self.log_text.see(tk.END)
             self.log_text.configure(state=tk.DISABLED)
         except tk.TclError:
             pass  # 窗口已经销毁
 
-    def _set_status(self, text: str, value: float | None = None) -> None:
+    def _set_status(self, text: str, value: float | None = None, kind: str = "normal") -> None:
         if threading.current_thread() is not threading.main_thread():
-            self._ui(self._set_status, text, value)
+            self._ui(self._set_status, text, value, kind)
             return
         try:
             self.status_var.set(text)
+            self.status_label.configure(
+                fg={"ok": "#18A058", "err": "#E5484D", "warn": "#D48806"}.get(
+                    kind, THEME["muted"]
+                )
+            )
             if value is not None:
                 self.progress["value"] = value
         except tk.TclError:
@@ -303,10 +536,9 @@ class DouyinDownloader:
             messagebox.showinfo("提示", "保存目录还不存在")
 
     # -- 开始 / 停止 -------------------------------------------------------- #
-    def _start_download(self) -> None:
-        if self.is_downloading:
-            return
-
+    # -- 表单校验 / 状态切换 ------------------------------------------------- #
+    def _read_form(self) -> tuple[str, str, int, int] | None:
+        """读出并校验表单，返回 (url, folder, count, threads)；不合法就弹窗并返回 None。"""
         url = extract_first_url(self.url_var.get())
         folder = self.folder_var.get().strip()
         try:
@@ -314,20 +546,20 @@ class DouyinDownloader:
             threads = max(1, min(8, int(self.thread_var.get())))
         except (tk.TclError, ValueError):
             messagebox.showerror("错误", "下载数量和并发数必须是整数")
-            return
+            return None
 
         if "douyin.com" not in url:
             messagebox.showerror("错误", "请输入抖音链接（博主主页、单条视频或分享文案）")
-            return
+            return None
         if not folder:
             messagebox.showerror("错误", "请选择保存文件夹")
-            return
+            return None
 
         try:
             os.makedirs(folder, exist_ok=True)
         except OSError as exc:
             messagebox.showerror("错误", f"无法创建保存目录：{exc}")
-            return
+            return None
 
         save_config(
             {
@@ -338,36 +570,337 @@ class DouyinDownloader:
                 "prefer_h264": self.compat_var.get(),
             }
         )
+        return url, folder, count, threads
 
+    def _begin_run(self, status: str) -> None:
+        """进入工作态：锁按钮、清日志、重置计数。"""
         self.is_downloading = True
         self.cancel_event = threading.Event()
         self._total = 0
         self._done = 0
         self._failures = []
-        self.btn_download.config(state=tk.DISABLED)
-        self.btn_login.config(state=tk.DISABLED)
+        for button in (self.btn_download, self.btn_login, self.btn_preview):
+            button.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.NORMAL)
         self.log_text.configure(state=tk.NORMAL)
         self.log_text.delete("1.0", tk.END)
         self.log_text.configure(state=tk.DISABLED)
-        self._set_status("正在获取内容列表...", 0)
+        self._set_status(status, 0)
 
+    def _start_download(self) -> None:
+        if self.is_downloading:
+            return
+        form = self._read_form()
+        if not form:
+            return
+        url, folder, count, threads = form
+        self._begin_run("正在获取内容列表...")
         threading.Thread(
             target=self._download_worker,
             args=(url, folder, count, threads, self.skip_var.get(), self.compat_var.get()),
             daemon=True,
         ).start()
 
+    def _start_preview(self) -> None:
+        """先抓列表、把封面铺出来让人挑，挑完再下。"""
+        if self.is_downloading:
+            return
+        form = self._read_form()
+        if not form:
+            return
+        url, folder, count, _threads = form
+        self._preview_ctx = {"folder": folder}
+        self._begin_run("正在获取内容列表（预览）...")
+        threading.Thread(target=self._preview_worker, args=(url, count), daemon=True).start()
+
+    def _preview_worker(self, url: str, count: int) -> None:
+        try:
+            self._log("正在打开页面获取内容列表...")
+            if STATE_FILE.exists():
+                self._log("检测到登录态，将复用 Cookie。")
+            items = self._fetch_items(url, count)
+            if not items:
+                self._log("未获取到内容：链接可能需要登录，或该主页没有公开作品。", "warn")
+                self._ui(self._set_status, "获取失败", 0, "err")
+                return
+            self._log(f"获取到 {len(items)} 个内容，正在加载封面...", "ok")
+            self._ui(self._set_status, f"预览 {len(items)} 个", None)
+            self._ui(self._show_preview, items)
+        except DownloadCancelled:
+            self._log("已停止。", "warn")
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"错误：{exc}", "err")
+            self._ui(messagebox.showerror, "错误", str(exc))
+        finally:
+            self._ui(self._finish)
+
     def _stop(self) -> None:
         self.cancel_event.set()
         self.btn_stop.config(state=tk.DISABLED)
-        self._log("已请求停止，正在结束当前任务...")
+        self._log("已请求停止，正在结束当前任务...", "warn")
 
     def _finish(self) -> None:
         self.is_downloading = False
-        self.btn_download.config(state=tk.NORMAL)
-        self.btn_login.config(state=tk.NORMAL)
+        for button in (self.btn_download, self.btn_login, self.btn_preview):
+            button.config(state=tk.NORMAL)
         self.btn_stop.config(state=tk.DISABLED)
+
+    # -- 预览窗口 ----------------------------------------------------------- #
+    @staticmethod
+    def _cover_url(item: dict[str, Any]) -> str | None:
+        """取封面地址：优先 video.cover，图集退到第一张图。"""
+        video = item.get("video") or {}
+        for key in ("cover", "origin_cover", "dynamic_cover"):
+            urls = (video.get(key) or {}).get("url_list") or []
+            if urls:
+                return urls[0]
+        for image in item.get("images") or []:
+            urls = image.get("url_list") or []
+            if urls:
+                return urls[0]
+        return None
+
+    @staticmethod
+    def _fetch_thumb(url: str) -> Image.Image | None:
+        try:
+            resp = requests.get(url, headers=BASE_HEADERS, timeout=20)
+            resp.raise_for_status()
+            image = Image.open(io.BytesIO(resp.content)).convert("RGB")
+        except Exception:  # noqa: BLE001 - 封面挂了不影响预览
+            return None
+        return ImageOps.fit(image, (THUMB_WIDTH, THUMB_HEIGHT), Image.LANCZOS)
+
+    @staticmethod
+    def _duration_text(item: dict[str, Any]) -> str:
+        raw = (item.get("video") or {}).get("duration") or 0
+        try:
+            seconds = float(raw) / 1000
+        except (TypeError, ValueError):
+            return ""
+        if seconds <= 0:
+            return ""
+        if seconds < 60:
+            return f"{int(seconds)} 秒"
+        return f"{int(seconds // 60)}分{int(seconds % 60)}秒"
+
+    def _show_preview(self, items: list[dict[str, Any]]) -> None:
+        """把抓到的作品铺成封面墙，勾选要下载的部分。"""
+        if not items:
+            return
+
+        entries = list(enumerate(items, start=1))
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"预览 · 共 {len(items)} 个作品")
+        dialog.geometry("1000x720")
+        dialog.minsize(840, 560)
+        dialog.configure(bg=THEME["bg"])
+        dialog.transient(self.root)
+
+        head = tk.Frame(dialog, bg=THEME["card"])
+        head.pack(fill=tk.X)
+        tk.Label(
+            head,
+            text="挑选要下载的作品",
+            bg=THEME["card"],
+            fg=THEME["text"],
+            font=("Microsoft YaHei UI", 13, "bold"),
+        ).pack(side=tk.LEFT, padx=(18, 10), pady=14)
+        tk.Label(
+            head,
+            text="取消勾选即可跳过；下载顺序按序号",
+            bg=THEME["card"],
+            fg=THEME["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side=tk.LEFT)
+
+        vars_ = [tk.BooleanVar(value=True) for _ in items]
+        count_var = tk.StringVar(value=f"已选 {len(items)} / {len(items)}")
+
+        foot = tk.Frame(dialog, bg=THEME["card"])
+        foot.pack(side=tk.BOTTOM, fill=tk.X)
+
+        btn_go = ttk.Button(foot, text="下载选中", style="Primary.TButton")
+        btn_go.pack(side=tk.RIGHT, padx=(8, 16), pady=12)
+
+        def update_count() -> None:
+            chosen = sum(1 for var in vars_ if var.get())
+            count_var.set(f"已选 {chosen} / {len(items)}")
+            btn_go.configure(text=f"下载选中（{chosen}）", state=tk.NORMAL if chosen else tk.DISABLED)
+
+        def set_all(flag: bool) -> None:
+            for var in vars_:
+                var.set(flag)
+            update_count()
+
+        def on_close() -> None:
+            try:
+                self.root.unbind_all("<MouseWheel>")
+            except tk.TclError:
+                pass
+            try:
+                dialog.destroy()
+            except tk.TclError:
+                pass
+
+        ttk.Button(foot, text="取消", style="Secondary.TButton", command=on_close).pack(
+            side=tk.RIGHT, pady=12
+        )
+        ttk.Button(foot, text="全选", style="Secondary.TButton", command=lambda: set_all(True)).pack(
+            side=tk.LEFT, padx=(16, 0), pady=12
+        )
+        ttk.Button(foot, text="清空", style="Secondary.TButton", command=lambda: set_all(False)).pack(
+            side=tk.LEFT, padx=(8, 0), pady=12
+        )
+        tk.Label(
+            foot,
+            textvariable=count_var,
+            bg=THEME["card"],
+            fg=THEME["muted"],
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side=tk.LEFT, padx=(14, 0))
+
+        wrap = tk.Frame(dialog, bg=THEME["bg"])
+        wrap.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+        canvas = tk.Canvas(wrap, bg=THEME["bg"], highlightthickness=0, bd=0)
+        scroll = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        inner = tk.Frame(canvas, bg=THEME["bg"])
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        def on_wheel(event) -> None:
+            canvas.yview_scroll(int(-event.delta / 120), "units")
+
+        self.root.bind_all("<MouseWheel>", on_wheel)
+
+        images: dict[int, Any] = {}
+        labels: dict[int, tk.Label] = {}
+        dialog.thumb_images = images  # 保住 PhotoImage 的引用，否则图会被回收
+
+        columns = 4
+        cell_width = THUMB_WIDTH + 24
+        cell_height = THUMB_HEIGHT + 94
+        for col in range(columns):
+            inner.columnconfigure(col, weight=1, uniform="cards")
+
+        for pos, (idx, item) in enumerate(entries):
+            cell = tk.Frame(
+                inner,
+                bg=THEME["card"],
+                highlightbackground=THEME["border"],
+                highlightthickness=1,
+                width=cell_width,
+                height=cell_height,
+            )
+            cell.grid(row=pos // columns, column=pos % columns, padx=6, pady=6, sticky="n")
+            cell.grid_propagate(False)
+
+            box = tk.Frame(cell, bg="#EFF1F4", width=THUMB_WIDTH, height=THUMB_HEIGHT)
+            box.place(x=(cell_width - THUMB_WIDTH) // 2, y=8)
+            box.pack_propagate(False)
+            label = tk.Label(
+                box, text="封面加载中…", bg="#EFF1F4", fg=THEME["muted"],
+                font=("Microsoft YaHei UI", 9),
+            )
+            label.place(relx=0.5, rely=0.5, anchor="center")
+            labels[idx] = label
+
+            desc = str(item.get("desc") or "").strip() or str(item.get("aweme_id") or "")
+            short = desc[:18] + ("…" if len(desc) > 18 else "")
+            tk.Label(
+                cell,
+                text=f"{idx:02d}  {short}",
+                anchor="nw",
+                justify=tk.LEFT,
+                wraplength=cell_width - 18,
+                bg=THEME["card"],
+                fg=THEME["text"],
+                font=("Microsoft YaHei UI", 9),
+            ).place(x=9, y=THUMB_HEIGHT + 12, width=cell_width - 18, height=40)
+
+            ttk.Checkbutton(
+                cell,
+                text="下载",
+                variable=vars_[idx - 1],
+                command=update_count,
+            ).place(x=6, y=cell_height - 28)
+
+            kind = "图集" if self._is_slideshow(item) else "视频"
+            duration = self._duration_text(item)
+            tk.Label(
+                cell,
+                text=f"{kind} · {duration}" if duration else kind,
+                bg=THEME["card"],
+                fg=THEME["muted"],
+                font=("Microsoft YaHei UI", 8),
+            ).place(relx=1.0, x=-9, y=cell_height - 22, anchor="ne")
+
+        def apply_thumb(idx: int, pil_image: Image.Image) -> None:
+            try:
+                photo = ImageTk.PhotoImage(pil_image)
+            except Exception:  # noqa: BLE001
+                return
+            images[idx] = photo
+            label = labels.get(idx)
+            try:
+                if label is not None and label.winfo_exists():
+                    label.configure(image=photo, text="")
+            except tk.TclError:
+                pass
+
+        def load_one(idx: int, item: dict[str, Any]) -> None:
+            url = self._cover_url(item)
+            if not url:
+                return
+            pil_image = self._fetch_thumb(url)
+            if pil_image is not None:
+                self._ui(apply_thumb, idx, pil_image)
+
+        pool = ThreadPoolExecutor(max_workers=5)
+        for idx, item in entries:
+            pool.submit(load_one, idx, item)
+        pool.shutdown(wait=False)
+
+        def do_download() -> None:
+            chosen = [(idx, item) for (idx, item), var in zip(entries, vars_) if var.get()]
+            if not chosen:
+                messagebox.showinfo("提示", "一个都没选")
+                return
+            folder = self._preview_ctx.get("folder") or self.folder_var.get().strip()
+            try:
+                threads = max(1, min(8, int(self.thread_var.get())))
+            except (tk.TclError, ValueError):
+                threads = 3
+            on_close()
+            self._begin_run(f"准备下载 {len(chosen)} 个...")
+            threading.Thread(
+                target=self._run_selected,
+                args=(chosen, folder, threads, self.skip_var.get(), self.compat_var.get()),
+                daemon=True,
+            ).start()
+
+        btn_go.configure(command=do_download)
+        btn_go.configure(text=f"下载选中（{len(items)}）")
+
+    def _run_selected(
+        self,
+        entries: list[tuple[int, dict[str, Any]]],
+        folder: str,
+        threads: int,
+        skip: bool,
+        prefer_h264: bool,
+    ) -> None:
+        try:
+            self._run_download(entries, folder, threads, skip, prefer_h264)
+        except DownloadCancelled:
+            self._log("已停止。", "warn")
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"错误：{exc}", "err")
+            self._ui(messagebox.showerror, "错误", str(exc))
+        finally:
+            self._ui(self._finish)
 
     # -- 下载主流程 --------------------------------------------------------- #
     def _download_worker(
@@ -380,65 +913,78 @@ class DouyinDownloader:
             items = self._fetch_items(url, count)
 
             if self.cancel_event.is_set():
-                self._log("已停止。")
+                self._log("已停止。", "warn")
                 return
 
             if not items:
-                self._log("未获取到内容：链接可能需要登录，或该主页没有公开作品。")
-                self._ui(self._set_status, "获取失败", 0)
+                self._log("未获取到内容：链接可能需要登录，或该主页没有公开作品。", "warn")
+                self._ui(self._set_status, "获取失败", 0, "err")
                 return
 
-            self._total = len(items)
-            self._log(f"获取到 {self._total} 个内容，并发 {threads} 开始下载。")
-            self._ui(self._set_status, f"共 {self._total} 个", 0)
-
-            with ThreadPoolExecutor(max_workers=threads) as pool:
-                futures = {
-                    pool.submit(self._download_one, idx, item, folder, skip, prefer_h264): idx
-                    for idx, item in enumerate(items, start=1)
-                }
-                for future in as_completed(futures):
-                    idx = futures[future]
-                    ok, message = future.result()
-                    if ok:
-                        self._log(f"[{idx}] 完成：{message}")
-                    elif message == "cancelled":
-                        continue
-                    else:
-                        self._log(f"[{idx}] 失败：{message}")
-                        with self._lock:
-                            self._failures.append(f"[{idx}] {message}")
-
-            if self.cancel_event.is_set():
-                self._log(f"已停止，完成 {self._done}/{self._total}。")
-                self._ui(self._set_status, "已停止", None)
-                return
-
-            self._ui(self._set_status, f"完成 {self._done}/{self._total}", 100)
-            self._log(f"全部结束：成功 {self._done}，失败 {len(self._failures)}。")
-
-            if self._failures:
-                preview = "\n".join(self._failures[:8])
-                more = "" if len(self._failures) <= 8 else f"\n... 另有 {len(self._failures) - 8} 条"
-                self._ui(
-                    messagebox.showwarning,
-                    "部分失败",
-                    f"成功 {self._done}/{self._total}，失败 {len(self._failures)}：\n\n{preview}{more}",
-                )
-            else:
-                self._ui(
-                    messagebox.showinfo,
-                    "完成",
-                    f"全部下载完成：{self._done}/{self._total}",
-                )
+            self._run_download(
+                list(enumerate(items, start=1)), folder, threads, skip, prefer_h264
+            )
         except DownloadCancelled:
-            self._log("已停止。")
+            self._log("已停止。", "warn")
         except Exception as exc:  # noqa: BLE001 - 兜底，界面不能因为一个异常就死掉
-            self._log(f"错误：{exc}")
-            self._ui(self._set_status, "发生错误", 0)
+            self._log(f"错误：{exc}", "err")
+            self._ui(self._set_status, "发生错误", 0, "err")
             self._ui(messagebox.showerror, "错误", str(exc))
         finally:
             self._ui(self._finish)
+
+    def _run_download(
+        self,
+        entries: list[tuple[int, dict[str, Any]]],
+        folder: str,
+        threads: int,
+        skip: bool,
+        prefer_h264: bool,
+    ) -> None:
+        """真正下载一批 (序号, 作品)。预览里挑出来的也是走这里。"""
+        self._total = len(entries)
+        self._log(f"准备下载 {self._total} 个内容，并发 {threads}。", "ok")
+        self._ui(self._set_status, f"共 {self._total} 个", 0)
+
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            futures = {
+                pool.submit(self._download_one, idx, item, folder, skip, prefer_h264): idx
+                for idx, item in entries
+            }
+            for future in as_completed(futures):
+                idx = futures[future]
+                ok, message = future.result()
+                if ok:
+                    self._log(f"[{idx}] 完成：{message}", "ok")
+                elif message == "cancelled":
+                    continue
+                else:
+                    self._log(f"[{idx}] 失败：{message}", "err")
+                    with self._lock:
+                        self._failures.append(f"[{idx}] {message}")
+
+        if self.cancel_event.is_set():
+            self._log(f"已停止，完成 {self._done}/{self._total}。", "warn")
+            self._ui(self._set_status, "已停止", None, "warn")
+            return
+
+        self._ui(self._set_status, f"完成 {self._done}/{self._total}", 100, "ok")
+        self._log(f"全部结束：成功 {self._done}，失败 {len(self._failures)}。", "ok")
+
+        if self._failures:
+            preview = "\n".join(self._failures[:8])
+            more = "" if len(self._failures) <= 8 else f"\n... 另有 {len(self._failures) - 8} 条"
+            self._ui(
+                messagebox.showwarning,
+                "部分失败",
+                f"成功 {self._done}/{self._total}，失败 {len(self._failures)}：\n\n{preview}{more}",
+            )
+        else:
+            self._ui(
+                messagebox.showinfo,
+                "完成",
+                f"全部下载完成：{self._done}/{self._total}",
+            )
 
     # -- 抓列表 ------------------------------------------------------------- #
     def _fetch_items(self, url: str, count: int) -> list[dict[str, Any]]:
